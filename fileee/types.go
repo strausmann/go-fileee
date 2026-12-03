@@ -3,6 +3,7 @@ package fileee
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -138,6 +139,9 @@ type Document struct {
 	SharedSpaceIDs   []string             `json:"sharedSpaceIds"`
 	ShareInformation ShareInformation     `json:"shareInformation"`
 	ForbiddenActions []DocumentAction     `json:"forbiddenActions"`
+
+	rawAttributesEnvelope map[string]json.RawMessage
+	rawDoc                map[string]json.RawMessage
 }
 
 // ShareInformation bündelt die aktiven anonymen Freigaben eines Dokuments. ShareIDs sind die IDs der
@@ -155,23 +159,86 @@ type documentAttributesEnvelope struct {
 func (d *Document) UnmarshalJSON(data []byte) error {
 	type shadow Document
 	aux := struct {
-		Attributes documentAttributesEnvelope `json:"attributes"`
+		Attributes json.RawMessage `json:"attributes"`
 		*shadow
 	}{shadow: (*shadow)(d)}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return fmt.Errorf("fileee: document decode: %w", err)
 	}
-	d.Attributes = aux.Attributes.Data
+
+	var topKeys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &topKeys); err == nil {
+		d.rawDoc = topKeys
+	}
+
+	if len(aux.Attributes) > 0 && string(aux.Attributes) != "null" {
+		var envMap map[string]json.RawMessage
+		if err := json.Unmarshal(aux.Attributes, &envMap); err != nil {
+			return fmt.Errorf("fileee: document attributes envelope decode: %w", err)
+		}
+		if dataRaw, ok := envMap["data"]; ok {
+			if err := json.Unmarshal(dataRaw, &d.Attributes); err != nil {
+				return err
+			}
+			delete(envMap, "data")
+		}
+		d.rawAttributesEnvelope = envMap
+	}
 	return nil
 }
 
 func (d Document) MarshalJSON() ([]byte, error) {
 	type shadow Document
+	var attrsJSON json.RawMessage
+	if len(d.rawAttributesEnvelope) > 0 {
+		envMap := make(map[string]json.RawMessage, len(d.rawAttributesEnvelope)+1)
+		for k, v := range d.rawAttributesEnvelope {
+			envMap[k] = v
+		}
+		dataBytes, err := json.Marshal(d.Attributes)
+		if err != nil {
+			return nil, err
+		}
+		envMap["data"] = dataBytes
+		b, err := json.Marshal(envMap)
+		if err != nil {
+			return nil, err
+		}
+		attrsJSON = b
+	} else {
+		b, err := json.Marshal(documentAttributesEnvelope{Data: d.Attributes})
+		if err != nil {
+			return nil, err
+		}
+		attrsJSON = b
+	}
+
+	if len(d.rawDoc) > 0 {
+		out := make(map[string]json.RawMessage, len(d.rawDoc)+1)
+		for k, v := range d.rawDoc {
+			out[k] = v
+		}
+		out["attributes"] = attrsJSON
+		if b, err := json.Marshal(d.ID); err == nil {
+			out["id"] = b
+		}
+		if b, err := json.Marshal(d.Version); err == nil {
+			out["version"] = b
+		}
+		if b, err := json.Marshal(d.Deleted); err == nil {
+			out["deleted"] = b
+		}
+		if b, err := json.Marshal(d.Status); err == nil {
+			out["status"] = b
+		}
+		return json.Marshal(out)
+	}
+
 	aux := struct {
-		Attributes documentAttributesEnvelope `json:"attributes"`
+		Attributes json.RawMessage `json:"attributes"`
 		shadow
 	}{
-		Attributes: documentAttributesEnvelope{Data: d.Attributes},
+		Attributes: attrsJSON,
 		shadow:     shadow(d),
 	}
 	return json.Marshal(aux)
@@ -416,6 +483,7 @@ type DocumentAttributes struct {
 	Reviewed         *bool
 	Secured          *bool
 	RawExtra         map[string]json.RawMessage
+	rawOriginals     map[string]json.RawMessage
 }
 
 func (d *DocumentAttributes) UnmarshalJSON(data []byte) error {
@@ -423,7 +491,10 @@ func (d *DocumentAttributes) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("fileee: attributes.data decode: %w", err)
 	}
-	*d = DocumentAttributes{RawExtra: map[string]json.RawMessage{}}
+	*d = DocumentAttributes{
+		RawExtra:     map[string]json.RawMessage{},
+		rawOriginals: map[string]json.RawMessage{},
+	}
 	for key, val := range raw {
 		var wrapper rawAttribute
 		if err := json.Unmarshal(val, &wrapper); err != nil {
@@ -433,40 +504,58 @@ func (d *DocumentAttributes) UnmarshalJSON(data []byte) error {
 		switch key {
 		case "title":
 			d.Title = decodeStringValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "documentTypeId":
 			d.DocumentTypeID = decodeStringValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "senderId":
 			d.SenderID = decodeStringValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "receiverId":
 			d.ReceiverID = decodeStringValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "invoiceId":
 			d.InvoiceID = decodeStringValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "paymentReference":
 			d.PaymentReference = decodeStringValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "contentLanguage":
 			d.ContentLanguage = decodeStringValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "customerId":
 			d.CustomerID = decodeStringValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "tagIds":
 			d.TagIDs = decodeStringSliceValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "invoiceDate":
 			d.InvoiceDate = decodeTimeValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "issueDate":
 			d.IssueDate = decodeTimeValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "invoiceDueDate":
 			d.InvoiceDueDate = decodeTimeValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "read":
 			d.Read = decodeBoolValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "reviewed":
 			d.Reviewed = decodeBoolValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "secured":
 			d.Secured = decodeBoolValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "payed":
 			d.Payed = decodeBoolValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "totalPageCount":
 			d.TotalPageCount = decodeIntValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		case "maxPageNr":
 			d.MaxPageNr = decodeIntValue(wrapper.Value)
+			d.rawOriginals[key] = val
 		// Gruppen-Attribute typisiert für Lesezugriff dekodieren UND das rohe Wrapper-JSON in
 		// RawExtra bewahren: Der verschachtelte Wrapper (mit enumClassName, per-Feld source/modified)
 		// lässt sich nicht verlustfrei rekonstruieren, daher wird er beim Update verbatim zurückgesendet.
@@ -555,29 +644,154 @@ func setListStrings(out map[string]json.RawMessage, key string, value []string) 
 	}
 }
 
+func patchWrapperValue(orig json.RawMessage, defaultType, defaultContainedType string, newVal any) (json.RawMessage, bool) {
+	m := map[string]json.RawMessage{}
+	if err := json.Unmarshal(orig, &m); err != nil {
+		return nil, false
+	}
+	vb, err := json.Marshal(newVal)
+	if err != nil {
+		return nil, false
+	}
+	m["value"] = vb
+	if _, ok := m["type"]; !ok && defaultType != "" {
+		tb, _ := json.Marshal(defaultType)
+		m["type"] = tb
+	}
+	if _, ok := m["containedType"]; !ok && defaultContainedType != "" {
+		cb, _ := json.Marshal(defaultContainedType)
+		m["containedType"] = cb
+	}
+	sb, _ := json.Marshal("USER")
+	m["source"] = sb
+	mb, _ := json.Marshal(time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+	m["modified"] = mb
+	out, err := json.Marshal(m)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func mergeSimpleString(out, originals map[string]json.RawMessage, key, value string) {
+	if orig, ok := originals[key]; ok {
+		var w rawAttribute
+		if err := json.Unmarshal(orig, &w); err == nil && decodeStringValue(w.Value) == value {
+			out[key] = orig
+			return
+		}
+		if value == "" {
+			return
+		}
+		if patched, ok := patchWrapperValue(orig, "TEXT", "", value); ok {
+			out[key] = patched
+			return
+		}
+	}
+	setSimpleString(out, key, value)
+}
+
+func mergeSimpleBool(out, originals map[string]json.RawMessage, key string, value *bool) {
+	if orig, ok := originals[key]; ok {
+		var w rawAttribute
+		if err := json.Unmarshal(orig, &w); err == nil {
+			origVal := decodeBoolValue(w.Value)
+			if (origVal == nil && value == nil) || (origVal != nil && value != nil && *origVal == *value) {
+				out[key] = orig
+				return
+			}
+		}
+		if value == nil {
+			return
+		}
+		if patched, ok := patchWrapperValue(orig, "BOOLEAN", "", *value); ok {
+			out[key] = patched
+			return
+		}
+	}
+	setSimpleBool(out, key, value)
+}
+
+func mergeSimpleInt(out, originals map[string]json.RawMessage, key string, value int) {
+	if orig, ok := originals[key]; ok {
+		var w rawAttribute
+		if err := json.Unmarshal(orig, &w); err == nil && decodeIntValue(w.Value) == value {
+			out[key] = orig
+			return
+		}
+		if value == 0 {
+			return
+		}
+		if patched, ok := patchWrapperValue(orig, "INTEGER", "", value); ok {
+			out[key] = patched
+			return
+		}
+	}
+	setSimpleInt(out, key, value)
+}
+
+func mergeSimpleTime(out, originals map[string]json.RawMessage, key string, value *time.Time) {
+	if orig, ok := originals[key]; ok {
+		var w rawAttribute
+		if err := json.Unmarshal(orig, &w); err == nil {
+			origVal := decodeTimeValue(w.Value)
+			if (origVal == nil && value == nil) || (origVal != nil && value != nil && origVal.Equal(*value)) {
+				out[key] = orig
+				return
+			}
+		}
+		if value == nil {
+			return
+		}
+		if patched, ok := patchWrapperValue(orig, "DATE", "", value.Format("2006-01-02")); ok {
+			out[key] = patched
+			return
+		}
+	}
+	setSimpleTime(out, key, value)
+}
+
+func mergeListStrings(out, originals map[string]json.RawMessage, key string, value []string) {
+	if orig, ok := originals[key]; ok {
+		var w rawAttribute
+		if err := json.Unmarshal(orig, &w); err == nil && slices.Equal(decodeStringSliceValue(w.Value), value) {
+			out[key] = orig
+			return
+		}
+		if len(value) == 0 {
+			return
+		}
+		if patched, ok := patchWrapperValue(orig, "LIST", "TEXT", value); ok {
+			out[key] = patched
+			return
+		}
+	}
+	setListStrings(out, key, value)
+}
+
 func (d DocumentAttributes) MarshalJSON() ([]byte, error) {
 	out := map[string]json.RawMessage{}
 	for k, v := range d.RawExtra {
 		out[k] = v
 	}
-	setSimpleString(out, "title", d.Title)
-	setSimpleString(out, "documentTypeId", d.DocumentTypeID)
-	setSimpleString(out, "senderId", d.SenderID)
-	setSimpleString(out, "receiverId", d.ReceiverID)
-	setSimpleString(out, "invoiceId", d.InvoiceID)
-	setSimpleString(out, "paymentReference", d.PaymentReference)
-	setSimpleString(out, "contentLanguage", d.ContentLanguage)
-	setSimpleString(out, "customerId", d.CustomerID)
-	setListStrings(out, "tagIds", d.TagIDs)
-	setSimpleTime(out, "invoiceDate", d.InvoiceDate)
-	setSimpleTime(out, "issueDate", d.IssueDate)
-	setSimpleTime(out, "invoiceDueDate", d.InvoiceDueDate)
-	setSimpleBool(out, "read", d.Read)
-	setSimpleBool(out, "reviewed", d.Reviewed)
-	setSimpleBool(out, "secured", d.Secured)
-	setSimpleBool(out, "payed", d.Payed)
-	setSimpleInt(out, "totalPageCount", d.TotalPageCount)
-	setSimpleInt(out, "maxPageNr", d.MaxPageNr)
+	mergeSimpleString(out, d.rawOriginals, "title", d.Title)
+	mergeSimpleString(out, d.rawOriginals, "documentTypeId", d.DocumentTypeID)
+	mergeSimpleString(out, d.rawOriginals, "senderId", d.SenderID)
+	mergeSimpleString(out, d.rawOriginals, "receiverId", d.ReceiverID)
+	mergeSimpleString(out, d.rawOriginals, "invoiceId", d.InvoiceID)
+	mergeSimpleString(out, d.rawOriginals, "paymentReference", d.PaymentReference)
+	mergeSimpleString(out, d.rawOriginals, "contentLanguage", d.ContentLanguage)
+	mergeSimpleString(out, d.rawOriginals, "customerId", d.CustomerID)
+	mergeListStrings(out, d.rawOriginals, "tagIds", d.TagIDs)
+	mergeSimpleTime(out, d.rawOriginals, "invoiceDate", d.InvoiceDate)
+	mergeSimpleTime(out, d.rawOriginals, "issueDate", d.IssueDate)
+	mergeSimpleTime(out, d.rawOriginals, "invoiceDueDate", d.InvoiceDueDate)
+	mergeSimpleBool(out, d.rawOriginals, "read", d.Read)
+	mergeSimpleBool(out, d.rawOriginals, "reviewed", d.Reviewed)
+	mergeSimpleBool(out, d.rawOriginals, "secured", d.Secured)
+	mergeSimpleBool(out, d.rawOriginals, "payed", d.Payed)
+	mergeSimpleInt(out, d.rawOriginals, "totalPageCount", d.TotalPageCount)
+	mergeSimpleInt(out, d.rawOriginals, "maxPageNr", d.MaxPageNr)
 	// Gruppen-Attribute (amount/grossIncome/netIncome/bankAccount1) werden verbatim aus RawExtra
 	// emittiert (siehe UnmarshalJSON) — kein verlustbehaftetes Rekonstruieren aus den typisierten
 	// Feldern.
